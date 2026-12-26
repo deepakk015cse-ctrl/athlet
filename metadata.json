@@ -1,0 +1,8 @@
+{
+  "name": "ATHLIX — Multi-Sport Performance Intelligence Platform",
+  "description": "Premium, scalable, data-driven sports intelligence platform empowering athletes, coaches, academy administrators, and scouts with performance analytics, Digital Twin modeling, What-If simulation, and scout discovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
