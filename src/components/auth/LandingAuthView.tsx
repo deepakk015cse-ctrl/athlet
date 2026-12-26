@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { ArrowRight, ShieldCheck, Activity, Users, Compass, BarChart3, Check } from 'lucide-react';
 import { useAthlix } from '../../context/AthlixContext';
+import { AuthPanel, type AuthMode } from './AuthPanel';
+import { Modal } from '../common/Modal';
 import heroStadiumImg from '../../assets/images/athlix_hero_stadium_1798299166349.jpg';
 import avatarAthlete from '../../assets/images/avatar_athlete_1798299164399.jpg';
 import avatarCoach from '../../assets/images/avatar_coach_1798299166184.jpg';
@@ -31,13 +33,20 @@ const ROLE_CARDS = [
 ];
 
 export const LandingAuthView: React.FC = () => {
-  const { signIn, sports } = useAthlix();
+  const { sports } = useAthlix();
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<AuthMode>('login');
+
+  const openAuth = (mode: AuthMode) => {
+    setAuthMode(mode);
+    setAuthModalOpen(true);
+  };
 
   return (
     <div className="min-h-screen bg-[#070d19] text-slate-100">
-      {/* 3-zone header: Wordmark | 4 links | CTA */}
+      {/* 3-zone header: Wordmark | 4 links | Sign In + Create Account */}
       <header className="sticky top-0 z-30 border-b border-slate-800/70 bg-[#070d19]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-6">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-6">
           <div className="flex items-center gap-2.5 shrink-0">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 font-bold text-white text-sm tracking-tight">
               A
@@ -60,12 +69,20 @@ export const LandingAuthView: React.FC = () => {
             </a>
           </nav>
 
-          <button
-            onClick={signIn}
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Sign In
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              onClick={() => openAuth('login')}
+              className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Sign In
+            </button>
+            <button
+              onClick={() => openAuth('register')}
+              className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Create Account
+            </button>
+          </div>
         </div>
       </header>
 
@@ -78,7 +95,7 @@ export const LandingAuthView: React.FC = () => {
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#070d19] via-[#070d19]/75 to-[#070d19]/50" />
 
-        <div className="relative mx-auto max-w-7xl px-6 py-24 md:py-32">
+        <div className="relative mx-auto max-w-7xl px-6 py-20 md:py-28">
           <div className="max-w-2xl">
             <h1 className="text-4xl font-bold tracking-tight text-white md:text-5xl lg:text-6xl leading-[1.08]">
               Multi-sport performance intelligence built for decisions.
@@ -89,21 +106,21 @@ export const LandingAuthView: React.FC = () => {
             </p>
             <div className="mt-8 flex flex-wrap items-center gap-3.5">
               <button
-                onClick={signIn}
+                onClick={() => openAuth('register')}
                 className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Continue with Google
+                Create Account
                 <ArrowRight className="h-4 w-4" />
               </button>
-              <a
-                href="#platform"
-                className="rounded-lg border border-slate-700 bg-slate-900/60 px-5 py-3 text-sm font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              <button
+                onClick={() => openAuth('login')}
+                className="rounded-lg border border-slate-700 bg-slate-900/70 px-5 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Explore Platform
-              </a>
+                Sign In
+              </button>
             </div>
             <p className="mt-4 text-xs text-slate-400">
-              Sign in with Google to access Athlete, Coach, Academy Admin, or Scout workspaces.
+              Sign in with email &amp; password or continue with Google.
             </p>
           </div>
 
@@ -253,14 +270,14 @@ export const LandingAuthView: React.FC = () => {
           <div className="max-w-xl">
             <div className="flex items-center gap-2 text-emerald-400 text-xs font-semibold uppercase tracking-wider">
               <ShieldCheck className="h-4 w-4" />
-              Privacy & Control
+              Privacy &amp; Control
             </div>
             <h2 className="mt-3 text-xl font-semibold text-white">
               Server-verified authentication and passport permissions
             </h2>
             <p className="mt-2 text-sm text-slate-400 leading-relaxed">
-              Every API request verifies your signed identity token, enforces role boundaries, and
-              checks athlete-controlled visibility before exposing biometric or contact fields.
+              Passwords are hashed on the server, every request verifies your session token, and
+              privileged administrator access requires approval before activation.
             </p>
             <div className="mt-5 flex flex-wrap gap-x-6 gap-y-2 text-xs text-slate-300">
               <span className="inline-flex items-center gap-1.5">
@@ -273,27 +290,64 @@ export const LandingAuthView: React.FC = () => {
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <Check className="h-3.5 w-3.5 text-emerald-400" />
-                Validated inputs
+                Rate-limited auth APIs
               </span>
             </div>
           </div>
 
-          <button
-            onClick={signIn}
-            className="mt-6 md:mt-0 inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Enter Workspace
-            <ArrowRight className="h-4 w-4" />
-          </button>
+          <div className="mt-6 flex flex-wrap gap-2.5 md:mt-0 shrink-0">
+            <button
+              onClick={() => openAuth('login')}
+              className="rounded-lg border border-slate-700 px-5 py-3 text-sm font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Sign In
+            </button>
+            <button
+              onClick={() => openAuth('register')}
+              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Create Account
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       </section>
 
       <footer className="border-t border-slate-800/70 py-8">
         <div className="mx-auto flex max-w-7xl flex-col gap-3 px-6 text-xs text-slate-500 sm:flex-row sm:items-center sm:justify-between">
           <span>ATHLIX · Multi-Sport Performance Intelligence</span>
-          <span>Google Sign-In authentication enabled</span>
+          <span>Email/Password &amp; Google Sign-In enabled</span>
         </div>
       </footer>
+
+      {/* Auth Modal */}
+      <Modal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        title={
+          authMode === 'register'
+            ? 'Create ATHLIX Account'
+            : authMode === 'forgot'
+            ? 'Forgot Password'
+            : authMode === 'reset'
+            ? 'Reset Password'
+            : 'Sign In to ATHLIX'
+        }
+        subtitle={
+          authMode === 'register'
+            ? 'Set up your role, sport, and account credentials'
+            : authMode === 'login'
+            ? 'Access your role-specific performance workspace'
+            : undefined
+        }
+        maxWidth={authMode === 'register' ? '2xl' : 'md'}
+      >
+        <AuthPanel
+          mode={authMode}
+          onModeChange={setAuthMode}
+          onClose={() => setAuthModalOpen(false)}
+        />
+      </Modal>
     </div>
   );
 };

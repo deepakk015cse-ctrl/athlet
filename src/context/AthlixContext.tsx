@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, signInWithGoogle, logOut } from '../lib/firebase';
+import { getMemorySessionToken, setMemorySessionToken } from '../lib/session';
 import { apiGet, apiPost, apiPatch, apiDelete, publicGet } from '../lib/api';
 import {
   UserProfile,
@@ -19,8 +20,39 @@ export interface ToastMessage {
   tone: 'success' | 'error' | 'info';
 }
 
+export interface RegisterPayload {
+  fullName: string;
+  email: string;
+  phone?: string;
+  password: string;
+  confirmPassword: string;
+  role: 'athlete' | 'coach' | 'academy_admin' | 'scout';
+  preferredSport: string;
+  termsAccepted: boolean;
+  position?: string;
+  club?: string;
+  age?: number | null;
+  organization?: string;
+  certification?: string;
+  nationality?: string;
+}
+
+export interface RegisterResponse {
+  success: boolean;
+  pendingAdminApproval: boolean;
+  message: string;
+}
+
+function getDefaultViewForRole(role: string): string {
+  if (role === 'coach') return 'coach-workspace';
+  if (role === 'academy_admin') return 'admin-command';
+  if (role === 'scout') return 'scout-discovery';
+  return 'dashboard';
+}
+
 interface AthlixContextType {
   firebaseUser: User | null;
+  isAuthenticated: boolean;
   authReady: boolean;
   dataLoading: boolean;
   apiError: string | null;
@@ -41,6 +73,8 @@ interface AthlixContextType {
   notify: (text: string, tone?: ToastMessage['tone']) => void;
   dismissToast: (id: string) => void;
   signIn: () => Promise<void>;
+  signInWithEmail: (email: string, password: string) => Promise<void>;
+  registerAccount: (payload: RegisterPayload) => Promise<RegisterResponse>;
   signOutUser: () => Promise<void>;
   refreshAll: (sportOverride?: string) => Promise<void>;
   updateProfile: (patch: Record<string, unknown>) => Promise<void>;
@@ -64,6 +98,7 @@ const AthlixContext = createContext<AthlixContextType | undefined>(undefined);
 
 export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [hasPasswordSession, setHasPasswordSession] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [dataLoading, setDataLoading] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -86,7 +121,7 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
+    }, 3800);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -102,9 +137,21 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     }
   }, []);
 
-  const refreshAll = useCallback(
-    async (sportOverride?: string) => {
-      if (!auth.currentUser) return;
+  const clearWorkspaceState = useCallback(() => {
+    setUser(null);
+    setDashboard(null);
+    setSessions([]);
+    setResults([]);
+    setGoals([]);
+    setRecords([]);
+    setNotifications([]);
+    setActiveView('dashboard');
+    setApiError(null);
+  }, []);
+
+  const hydrateWorkspace = useCallback(
+    async (setInitialRoleView: boolean, sportOverride?: string) => {
+      if (!getMemorySessionToken() && !auth.currentUser) return;
       setDataLoading(true);
       setApiError(null);
       try {
@@ -116,8 +163,12 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
         setUser(meRes.user);
         setSports(sportsRes.sports);
 
-        const targetSport = sportOverride || selectedSportId || meRes.user.sport || 'football';
+        const targetSport = sportOverride || meRes.user.sport || 'football';
         setSelectedSportIdState(targetSport);
+
+        if (setInitialRoleView) {
+          setActiveView(getDefaultViewForRole(meRes.user.role));
+        }
 
         const [dashRes, sessRes, resRes, goalRes, recRes, notifRes] = await Promise.all([
           apiGet<DashboardPayload>(`/api/dashboard?sport=${encodeURIComponent(targetSport)}`),
@@ -135,88 +186,53 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
         setRecords(recRes.records);
         setNotifications(notifRes.notifications);
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unable to sync data';
+        const message = err instanceof Error ? err.message : 'Unable to load workspace';
         setApiError(message);
       } finally {
         setDataLoading(false);
       }
     },
-    [selectedSportId]
+    []
   );
 
-  // Set initial landing view per role only when first signing in
+  const refreshAll = useCallback(
+    async (sportOverride?: string) => {
+      await hydrateWorkspace(false, sportOverride || selectedSportId);
+    },
+    [hydrateWorkspace, selectedSportId]
+  );
+
+  // Sync Firebase Google Sign-In state
   useEffect(() => {
     loadSports();
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       setAuthReady(true);
       if (fbUser) {
-        setDataLoading(true);
-        try {
-          const [meRes, sportsRes] = await Promise.all([
-            apiGet<{ user: UserProfile }>('/api/auth/me'),
-            publicGet<{ sports: SportDefinition[] }>('/api/sports'),
-          ]);
-          setUser(meRes.user);
-          setSports(sportsRes.sports);
-          const sport = meRes.user.sport || 'football';
-          setSelectedSportIdState(sport);
-
-          if (meRes.user.role === 'coach') setActiveView('coach-workspace');
-          else if (meRes.user.role === 'academy_admin') setActiveView('admin-command');
-          else if (meRes.user.role === 'scout') setActiveView('scout-discovery');
-          else setActiveView('dashboard');
-
-          const [dashRes, sessRes, resRes, goalRes, recRes, notifRes] = await Promise.all([
-            apiGet<DashboardPayload>(`/api/dashboard?sport=${encodeURIComponent(sport)}`),
-            apiGet<{ sessions: TrainingSession[] }>('/api/sessions'),
-            apiGet<{ results: CompetitionResult[] }>('/api/results'),
-            apiGet<{ goals: PerformanceGoal[] }>('/api/goals'),
-            apiGet<{ records: PerformanceRecord[] }>('/api/records'),
-            apiGet<{ notifications: NotificationItem[] }>('/api/notifications'),
-          ]);
-          setDashboard(dashRes);
-          setSessions(sessRes.sessions);
-          setResults(resRes.results);
-          setGoals(goalRes.goals);
-          setRecords(recRes.records);
-          setNotifications(notifRes.notifications);
-          setApiError(null);
-        } catch (err) {
-          setApiError(err instanceof Error ? err.message : 'Unable to load workspace');
-        } finally {
-          setDataLoading(false);
-        }
-      } else {
-        setUser(null);
-        setDashboard(null);
-        setSessions([]);
-        setResults([]);
-        setGoals([]);
-        setRecords([]);
-        setNotifications([]);
-        setActiveView('dashboard');
+        // Clear any prior password token when Google session becomes active
+        setMemorySessionToken(null);
+        setHasPasswordSession(false);
+        await hydrateWorkspace(true);
+      } else if (!getMemorySessionToken()) {
+        clearWorkspaceState();
       }
     });
     return () => unsub();
-  }, [loadSports]);
+  }, [loadSports, hydrateWorkspace, clearWorkspaceState]);
 
-  const setSelectedSportId = useCallback(
-    async (id: string) => {
-      setSelectedSportIdState(id);
-      if (auth.currentUser) {
-        try {
-          const dashRes = await apiGet<DashboardPayload>(
-            `/api/dashboard?sport=${encodeURIComponent(id)}`
-          );
-          setDashboard(dashRes);
-        } catch {
-          // Non-fatal
-        }
+  const setSelectedSportId = useCallback(async (id: string) => {
+    setSelectedSportIdState(id);
+    if (getMemorySessionToken() || auth.currentUser) {
+      try {
+        const dashRes = await apiGet<DashboardPayload>(
+          `/api/dashboard?sport=${encodeURIComponent(id)}`
+        );
+        setDashboard(dashRes);
+      } catch {
+        // Non-fatal
       }
-    },
-    []
-  );
+    }
+  }, []);
 
   const signIn = useCallback(async () => {
     try {
@@ -226,10 +242,85 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     }
   }, [notify]);
 
+  const signInWithEmail = useCallback(
+    async (email: string, password: string) => {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+
+      let payload: { token?: string; user?: UserProfile; error?: string } = {};
+      try {
+        payload = await res.json();
+      } catch {
+        payload = {};
+      }
+
+      if (!res.ok || !payload.token || !payload.user) {
+        throw new Error(payload.error || 'Invalid email or password');
+      }
+
+      // Hold session token strictly in memory (never localStorage)
+      setMemorySessionToken(payload.token);
+      setHasPasswordSession(true);
+      setUser(payload.user);
+      setSelectedSportIdState(payload.user.sport || 'football');
+      setActiveView(getDefaultViewForRole(payload.user.role));
+      await hydrateWorkspace(true, payload.user.sport || 'football');
+      notify(`Welcome back, ${payload.user.name.split(' ')[0]}`);
+    },
+    [hydrateWorkspace, notify]
+  );
+
+  const registerAccount = useCallback(async (body: RegisterPayload): Promise<RegisterResponse> => {
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    let payload: Partial<RegisterResponse> & {
+      error?: string;
+      fieldErrors?: Record<string, string[]>;
+    } = {};
+    try {
+      payload = await res.json();
+    } catch {
+      payload = {};
+    }
+
+    if (!res.ok || !payload.success) {
+      throw new Error(payload.error || 'Could not create account');
+    }
+
+    return {
+      success: true,
+      pendingAdminApproval: Boolean(payload.pendingAdminApproval),
+      message: payload.message || 'Account created. Please sign in.',
+    };
+  }, []);
+
   const signOutUser = useCallback(async () => {
-    await logOut();
+    const memToken = getMemorySessionToken();
+    if (memToken) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${memToken}` },
+        });
+      } catch {
+        // Ignore network error during sign out
+      }
+      setMemorySessionToken(null);
+      setHasPasswordSession(false);
+    }
+    if (auth.currentUser) {
+      await logOut();
+    }
+    clearWorkspaceState();
     notify('Signed out', 'info');
-  }, [notify]);
+  }, [clearWorkspaceState, notify]);
 
   const updateProfile = useCallback(
     async (patch: Record<string, unknown>) => {
@@ -360,11 +451,13 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
   );
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+  const isAuthenticated = Boolean(firebaseUser || hasPasswordSession);
 
   return (
     <AthlixContext.Provider
       value={{
         firebaseUser,
+        isAuthenticated,
         authReady,
         dataLoading,
         apiError,
@@ -385,6 +478,8 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
         notify,
         dismissToast,
         signIn,
+        signInWithEmail,
+        registerAccount,
         signOutUser,
         refreshAll,
         updateProfile,

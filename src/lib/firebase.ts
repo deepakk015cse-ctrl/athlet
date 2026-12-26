@@ -8,6 +8,8 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+import { getMemorySessionToken } from './session';
+
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
@@ -24,11 +26,17 @@ export async function logOut(): Promise<void> {
 }
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  const currentUser = auth.currentUser;
-  if (!currentUser) {
-    throw new Error('Authentication required');
+  const memToken = getMemorySessionToken();
+  let token: string | null = memToken;
+
+  if (!token) {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('Authentication required');
+    }
+    token = await currentUser.getIdToken();
   }
-  const token = await currentUser.getIdToken();
+
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   if (init.body && !headers.has('Content-Type')) {

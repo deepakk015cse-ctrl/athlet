@@ -1,10 +1,12 @@
 import { Router, type Request, type Response } from 'express';
+import crypto from 'crypto';
 import { z } from 'zod';
-import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import { GoogleGenAI } from '@google/genai';
 import { getDb, runDbQuery } from '../db/index.ts';
 import {
   users,
+  roles,
   sports,
   sportMetrics,
   athleteProfiles,
@@ -19,9 +21,26 @@ import {
   sharingPermissions,
   scoutWatchlist,
   notifications,
+  authSessions,
+  passwordResetTokens,
 } from '../db/schema.ts';
 import { ensureCatalogSeeded, seedStarterDataForUser } from '../db/seedData.ts';
-import { requireAuth, requireRoles, type AppUserRole } from '../middleware/auth.ts';
+import {
+  requireAuth,
+  requireRoles,
+  INITIAL_ADMIN_EMAILS,
+  makePassportCode,
+  type AppUserRole,
+} from '../middleware/auth.ts';
+import {
+  hashPassword,
+  verifyPassword,
+  generateSessionToken,
+  generateResetToken,
+  hashToken,
+  isStrongPassword,
+  createRateLimiter,
+} from '../lib/authCrypto.ts';
 import {
   computeDigitalTwin,
   computeWorkloadMetrics,
@@ -198,6 +217,392 @@ apiRouter.get('/sports', async (_req, res) => {
   }
 });
 
+// ---------- PUBLIC AUTHENTICATION ENDPOINTS ----------
+
+const authLimiter = createRateLimiter(20, 15 * 60 * 1000);
+const phoneRegex = /^\+?[0-9\s\-().]{7,20}$/;
+
+const registerSchema = z
+  .object({
+    fullName: z.string().trim().min(2, 'Full name is required').max(100),
+    email: z.string().trim().email('Enter a valid email address').max(160),
+    phone: z
+      .string()
+      .trim()
+      .optional()
+      .refine((v) => !v || phoneRegex.test(v), 'Enter a valid phone number'),
+    password: z
+      .string()
+      .min(8, 'Password must be at least 8 characters')
+      .max(128, 'Password is too long')
+      .refine(
+        isStrongPassword,
+        'Include uppercase, lowercase, a number, and a symbol'
+      ),
+    confirmPassword: z.string(),
+    role: z.enum(['athlete', 'coach', 'academy_admin', 'scout']),
+    preferredSport: z.string().trim().min(1, 'Select a preferred sport').max(50),
+    termsAccepted: z.literal(true, {
+      message: 'Accept the Terms & Conditions to continue',
+    }),
+    // Optional role-specific fields
+    position: z.string().trim().max(80).optional(),
+    club: z.string().trim().max(120).optional(),
+    age: z.number().int().min(10).max(99).nullable().optional(),
+    organization: z.string().trim().max(120).optional(),
+    certification: z.string().trim().max(120).optional(),
+    nationality: z.string().trim().max(80).optional(),
+  })
+  .refine((d) => d.password === d.confirmPassword, {
+    path: ['confirmPassword'],
+    message: 'Passwords do not match',
+  });
+
+apiRouter.post('/auth/register', authLimiter, async (req, res) => {
+  try {
+    const parsed = registerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const flat = parsed.error.flatten().fieldErrors;
+      const firstErr = Object.values(flat).flat()[0] || 'Please check your registration details';
+      return res.status(400).json({ error: firstErr, fieldErrors: flat });
+    }
+
+    await ensureCatalogSeeded();
+    const db = getDb();
+    const d = parsed.data;
+    const normalizedEmail = d.email.toLowerCase();
+
+    const existing = await runDbQuery('checkDuplicateEmail', () =>
+      db.select({ id: users.id }).from(users).where(eq(users.email, normalizedEmail)).limit(1)
+    );
+    if (existing.length > 0) {
+      return res.status(409).json({
+        error: 'An account with this email already exists',
+        fieldErrors: { email: ['An account with this email already exists'] },
+      });
+    }
+
+    // Validate preferred sport exists
+    const sportRow = await runDbQuery('checkSportExists', () =>
+      db.select({ id: sports.id }).from(sports).where(eq(sports.id, d.preferredSport)).limit(1)
+    );
+    const sportId = sportRow.length > 0 ? sportRow[0].id : 'football';
+
+    // Privileged role gating: academy_admin requires approval unless email is pre-authorized
+    const isAdminAllowed = INITIAL_ADMIN_EMAILS.has(normalizedEmail);
+    const needsApproval = d.role === 'academy_admin' && !isAdminAllowed;
+    const assignedRole: AppUserRole = needsApproval ? 'athlete' : d.role;
+    const requestedRole: string | null = needsApproval ? 'academy_admin' : null;
+    const roleApprovalStatus = needsApproval ? 'pending' : 'approved';
+
+    const passwordHash = await hashPassword(d.password);
+    const uid = `local_${crypto.randomUUID()}`;
+
+    const createdUser = await runDbQuery('registerUser', async () => {
+      await db
+        .insert(roles)
+        .values({ name: assignedRole, description: `${assignedRole} role` })
+        .onConflictDoNothing();
+
+      const [userRow] = await db
+        .insert(users)
+        .values({
+          uid,
+          email: normalizedEmail,
+          name: d.fullName,
+          phone: d.phone || null,
+          passwordHash,
+          authProvider: 'password',
+          role: assignedRole,
+          requestedRole,
+          roleApprovalStatus,
+          termsAcceptedAt: new Date(),
+          verified: false,
+          status: 'active',
+          onboardingComplete: true,
+        })
+        .returning({
+          id: users.id,
+          email: users.email,
+          name: users.name,
+          role: users.role,
+          requestedRole: users.requestedRole,
+          roleApprovalStatus: users.roleApprovalStatus,
+        });
+
+      await db.insert(athleteProfiles).values({
+        userId: userRow.id,
+        sportId,
+        position: d.position || null,
+        club: d.club || null,
+        nationality: d.nationality || null,
+        age: d.age ?? null,
+        organization: d.organization || null,
+        certification: d.certification || null,
+        verified: false,
+      });
+
+      await db.insert(performancePassports).values({
+        athleteId: userRow.id,
+        passportCode: makePassportCode(userRow.id),
+        visibility: 'scout_only',
+      });
+
+      await db.insert(notifications).values({
+        userId: userRow.id,
+        title: needsApproval ? 'Account created (admin review pending)' : 'Welcome to ATHLIX',
+        message: needsApproval
+          ? 'Your account is active with Athlete access while an existing administrator reviews your Academy Administrator request.'
+          : 'Your profile is ready. Log your first session or load starter sample data from the dashboard.',
+        type: 'system',
+        read: false,
+        actionView:
+          assignedRole === 'coach'
+            ? 'coach-workspace'
+            : assignedRole === 'academy_admin'
+            ? 'admin-command'
+            : assignedRole === 'scout'
+            ? 'scout-discovery'
+            : 'dashboard',
+      });
+
+      return userRow;
+    });
+
+    return res.status(201).json({
+      success: true,
+      pendingAdminApproval: needsApproval,
+      message: needsApproval
+        ? 'Account created. Administrator privileges require approval — you can sign in now with Athlete access.'
+        : 'Account created successfully. Please sign in with your email and password.',
+      user: createdUser,
+    });
+  } catch (err) {
+    // Catch unique constraint race condition gracefully
+    if (err instanceof Error && err.cause && typeof err.cause === 'object' && 'code' in err.cause && (err.cause as { code?: string }).code === '23505') {
+      return res.status(409).json({
+        error: 'An account with this email already exists',
+        fieldErrors: { email: ['An account with this email already exists'] },
+      });
+    }
+    return safeError(res, err, 'Could not create account. Please try again.');
+  }
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().email('Enter a valid email address'),
+  password: z.string().min(1, 'Password is required').max(128),
+});
+
+apiRouter.post('/auth/login', authLimiter, async (req, res) => {
+  try {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Enter a valid email and password' });
+    }
+    const db = getDb();
+    const normalizedEmail = parsed.data.email.toLowerCase();
+
+    const rows = await runDbQuery('loginLookup', () =>
+      db.select().from(users).where(eq(users.email, normalizedEmail)).limit(1)
+    );
+
+    if (rows.length === 0) {
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    const userRow = rows[0];
+    if (userRow.status === 'suspended') {
+      return res.status(403).json({ error: 'Account is suspended' });
+    }
+
+    if (!userRow.passwordHash) {
+      return res.status(401).json({
+        error: 'This account uses Google Sign-In. Continue with Google to sign in.',
+      });
+    }
+
+    const valid = await verifyPassword(parsed.data.password, userRow.passwordHash);
+    if (!valid) {
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    const rawToken = generateSessionToken();
+    const tokenDigest = hashToken(rawToken);
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+    await runDbQuery('createAuthSession', () =>
+      db.insert(authSessions).values({
+        userId: userRow.id,
+        tokenHash: tokenDigest,
+        expiresAt,
+      })
+    );
+
+    const [profileRows, passportRows] = await runDbQuery('loginProfile', () =>
+      Promise.all([
+        db.select().from(athleteProfiles).where(eq(athleteProfiles.userId, userRow.id)).limit(1),
+        db.select().from(performancePassports).where(eq(performancePassports.athleteId, userRow.id)).limit(1),
+      ])
+    );
+
+    const p = profileRows[0];
+    const pass = passportRows[0];
+
+    return res.json({
+      token: rawToken,
+      expiresAt: expiresAt.toISOString(),
+      user: {
+        id: userRow.id,
+        uid: userRow.uid,
+        name: userRow.name,
+        email: userRow.email,
+        phone: userRow.phone ?? '',
+        authProvider: userRow.authProvider,
+        role: userRow.role,
+        requestedRole: userRow.requestedRole,
+        roleApprovalStatus: userRow.roleApprovalStatus,
+        avatar: userRow.avatarUrl,
+        verified: userRow.verified,
+        onboardingComplete: userRow.onboardingComplete,
+        sport: p?.sportId ?? 'football',
+        position: p?.position ?? '',
+        club: p?.club ?? '',
+        organization: p?.organization ?? '',
+        certification: p?.certification ?? '',
+        nationality: p?.nationality ?? '',
+        age: p?.age ?? undefined,
+        heightCm: p?.heightCm ?? undefined,
+        weightKg: p?.weightKg ?? undefined,
+        dominantSide: p?.dominantSide ?? undefined,
+        availabilityStatus: p?.availabilityStatus ?? 'Available',
+        bio: p?.bio ?? '',
+        passportVisibility: pass?.visibility ?? 'scout_only',
+        passportCode: pass?.passportCode ?? '',
+      },
+    });
+  } catch (err) {
+    return safeError(res, err, 'Unable to sign in right now');
+  }
+});
+
+apiRouter.post('/auth/logout', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim();
+      if (token.startsWith('ath_')) {
+        const db = getDb();
+        await runDbQuery('revokeSession', () =>
+          db.delete(authSessions).where(eq(authSessions.tokenHash, hashToken(token)))
+        );
+      }
+    }
+    return res.json({ success: true });
+  } catch {
+    return res.json({ success: true });
+  }
+});
+
+apiRouter.post('/auth/forgot-password', authLimiter, async (req, res) => {
+  try {
+    const parsed = z.object({ email: z.string().trim().email('Enter a valid email address') }).safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Enter a valid email address' });
+    }
+    const db = getDb();
+    const normalizedEmail = parsed.data.email.toLowerCase();
+
+    const rows = await runDbQuery('forgotLookup', () =>
+      db.select({ id: users.id }).from(users).where(eq(users.email, normalizedEmail)).limit(1)
+    );
+
+    if (rows.length > 0) {
+      const rawResetToken = generateResetToken();
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+      await runDbQuery('storeResetToken', () =>
+        db.insert(passwordResetTokens).values({
+          userId: rows[0].id,
+          tokenHash: hashToken(rawResetToken),
+          expiresAt,
+        })
+      );
+      // Do not log or return raw reset tokens; outbound email requires an SMTP provider.
+    }
+
+    return res.json({
+      message:
+        'If an account exists for that email, a password reset request has been recorded. Outbound email delivery requires SMTP configuration.',
+    });
+  } catch (err) {
+    return safeError(res, err, 'Unable to process reset request');
+  }
+});
+
+const resetPasswordSchema = z
+  .object({
+    token: z.string().trim().min(16, 'Enter a valid reset token').max(128),
+    password: z
+      .string()
+      .min(8, 'Password must be at least 8 characters')
+      .max(128)
+      .refine(isStrongPassword, 'Include uppercase, lowercase, a number, and a symbol'),
+    confirmPassword: z.string(),
+  })
+  .refine((d) => d.password === d.confirmPassword, {
+    path: ['confirmPassword'],
+    message: 'Passwords do not match',
+  });
+
+apiRouter.post('/auth/reset-password', authLimiter, async (req, res) => {
+  try {
+    const parsed = resetPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const firstErr = Object.values(parsed.error.flatten().fieldErrors).flat()[0] || 'Invalid reset details';
+      return res.status(400).json({ error: firstErr });
+    }
+    const db = getDb();
+    const digest = hashToken(parsed.data.token);
+
+    const tokenRows = await runDbQuery('lookupResetToken', () =>
+      db
+        .select()
+        .from(passwordResetTokens)
+        .where(
+          and(
+            eq(passwordResetTokens.tokenHash, digest),
+            isNull(passwordResetTokens.usedAt),
+            gt(passwordResetTokens.expiresAt, new Date())
+          )
+        )
+        .limit(1)
+    );
+
+    if (tokenRows.length === 0) {
+      return res.status(400).json({ error: 'Reset token is invalid or expired' });
+    }
+
+    const newHash = await hashPassword(parsed.data.password);
+    const userId = tokenRows[0].userId;
+
+    await runDbQuery('completePasswordReset', async () => {
+      await db
+        .update(users)
+        .set({ passwordHash: newHash, updatedAt: new Date() })
+        .where(eq(users.id, userId));
+      await db
+        .update(passwordResetTokens)
+        .set({ usedAt: new Date() })
+        .where(eq(passwordResetTokens.id, tokenRows[0].id));
+      await db.delete(authSessions).where(eq(authSessions.userId, userId));
+    });
+
+    return res.json({ message: 'Password updated. Please sign in with your new password.' });
+  } catch (err) {
+    return safeError(res, err, 'Unable to reset password');
+  }
+});
+
 // ---------- AUTHENTICATED ROUTES ----------
 apiRouter.use(requireAuth);
 
@@ -221,13 +626,19 @@ apiRouter.get('/auth/me', async (req, res) => {
         uid: u.uid,
         name: u.name,
         email: u.email,
+        phone: u.phone ?? '',
+        authProvider: u.authProvider,
         role: u.role,
+        requestedRole: u.requestedRole,
+        roleApprovalStatus: u.roleApprovalStatus,
         avatar: u.avatarUrl,
         verified: u.verified,
         onboardingComplete: u.onboardingComplete,
         sport: p?.sportId ?? 'football',
         position: p?.position ?? '',
         club: p?.club ?? '',
+        organization: p?.organization ?? '',
+        certification: p?.certification ?? '',
         nationality: p?.nationality ?? '',
         age: p?.age ?? undefined,
         heightCm: p?.heightCm ?? undefined,
@@ -246,9 +657,12 @@ apiRouter.get('/auth/me', async (req, res) => {
 
 const updateProfileSchema = z.object({
   name: z.string().min(1).max(100).optional(),
+  phone: z.string().trim().max(24).optional(),
   sport: z.string().min(1).max(50).optional(),
   position: z.string().max(80).optional(),
   club: z.string().max(120).optional(),
+  organization: z.string().max(120).optional(),
+  certification: z.string().max(120).optional(),
   nationality: z.string().max(80).optional(),
   age: z.number().int().min(10).max(99).nullable().optional(),
   heightCm: z.number().int().min(100).max(250).nullable().optional(),
@@ -274,6 +688,7 @@ apiRouter.patch('/profile', async (req, res) => {
     await runDbQuery('updateProfile', async () => {
       const userUpdates: Record<string, unknown> = { updatedAt: new Date() };
       if (data.name !== undefined) userUpdates.name = data.name.trim();
+      if (data.phone !== undefined) userUpdates.phone = data.phone.trim() || null;
       if (data.onboardingComplete !== undefined) userUpdates.onboardingComplete = data.onboardingComplete;
       if (data.initialRole && !u.onboardingComplete && u.role !== 'academy_admin') {
         userUpdates.role = data.initialRole;
@@ -285,6 +700,8 @@ apiRouter.patch('/profile', async (req, res) => {
       if (data.sport !== undefined) profileUpdates.sportId = data.sport;
       if (data.position !== undefined) profileUpdates.position = data.position;
       if (data.club !== undefined) profileUpdates.club = data.club;
+      if (data.organization !== undefined) profileUpdates.organization = data.organization;
+      if (data.certification !== undefined) profileUpdates.certification = data.certification;
       if (data.nationality !== undefined) profileUpdates.nationality = data.nationality;
       if (data.age !== undefined) profileUpdates.age = data.age;
       if (data.heightCm !== undefined) profileUpdates.heightCm = data.heightCm;
@@ -300,6 +717,8 @@ apiRouter.patch('/profile', async (req, res) => {
           sportId: data.sport ?? 'football',
           position: data.position ?? null,
           club: data.club ?? null,
+          organization: data.organization ?? null,
+          certification: data.certification ?? null,
           nationality: data.nationality ?? null,
           age: data.age ?? null,
           heightCm: data.heightCm ?? null,
@@ -1301,7 +1720,20 @@ apiRouter.get('/admin/overview', requireRoles('academy_admin'), async (_req, res
       'adminOverview',
       () =>
         Promise.all([
-          db.select({ id: users.id, name: users.name, email: users.email, role: users.role, status: users.status, verified: users.verified, createdAt: users.createdAt }).from(users).orderBy(desc(users.createdAt)),
+          db
+            .select({
+              id: users.id,
+              name: users.name,
+              email: users.email,
+              role: users.role,
+              requestedRole: users.requestedRole,
+              roleApprovalStatus: users.roleApprovalStatus,
+              status: users.status,
+              verified: users.verified,
+              createdAt: users.createdAt,
+            })
+            .from(users)
+            .orderBy(desc(users.createdAt)),
           db.select().from(athleteProfiles),
           db.select().from(teams),
           db.select({ count: sql<number>`count(*)::int` }).from(trainingSessions),
@@ -1317,6 +1749,7 @@ apiRouter.get('/admin/overview', requireRoles('academy_admin'), async (_req, res
         athletesCount: allUsers.filter((u) => u.role === 'athlete').length,
         coachesCount: allUsers.filter((u) => u.role === 'coach').length,
         scoutsCount: allUsers.filter((u) => u.role === 'scout').length,
+        pendingApprovals: allUsers.filter((u) => u.roleApprovalStatus === 'pending').length,
         teamsCount: allTeams.length,
         sessionsCount: sessionCountRows[0]?.count ?? 0,
         resultsCount: resultCountRows[0]?.count ?? 0,
@@ -1326,6 +1759,7 @@ apiRouter.get('/admin/overview', requireRoles('academy_admin'), async (_req, res
         ...u,
         sportId: profileMap.get(u.id)?.sportId ?? 'football',
         club: profileMap.get(u.id)?.club ?? '',
+        organization: profileMap.get(u.id)?.organization ?? '',
       })),
     });
   } catch (err) {
@@ -1340,22 +1774,51 @@ apiRouter.patch('/admin/users/:id/role', requireRoles('academy_admin'), async (r
       .object({
         role: z.enum(['athlete', 'coach', 'academy_admin', 'scout']),
         verified: z.boolean().optional(),
+        roleApprovalStatus: z.enum(['approved', 'pending', 'rejected']).optional(),
       })
       .safeParse(req.body);
     if (!id || !parsed.success) return res.status(400).json({ error: 'Invalid role update' });
 
     const db = getDb();
-    const updates: { role: AppUserRole; verified?: boolean; updatedAt: Date } = {
+    const updates: Record<string, unknown> = {
       role: parsed.data.role,
       updatedAt: new Date(),
     };
     if (parsed.data.verified !== undefined) updates.verified = parsed.data.verified;
+    if (parsed.data.roleApprovalStatus !== undefined) {
+      updates.roleApprovalStatus = parsed.data.roleApprovalStatus;
+      if (parsed.data.roleApprovalStatus !== 'pending') {
+        updates.requestedRole = null;
+      }
+    }
 
-    const [updated] = await runDbQuery('updateUserRole', () =>
-      db.update(users).set(updates).where(eq(users.id, id)).returning()
-    );
+    const [updated] = await runDbQuery('updateUserRole', async () => {
+      const resRows = await db.update(users).set(updates).where(eq(users.id, id)).returning();
+      if (resRows[0] && parsed.data.roleApprovalStatus) {
+        await db.insert(notifications).values({
+          userId: id,
+          title:
+            parsed.data.roleApprovalStatus === 'approved'
+              ? 'Role request approved'
+              : 'Role request updated',
+          message:
+            parsed.data.roleApprovalStatus === 'approved'
+              ? `An administrator approved your ${parsed.data.role.replace('_', ' ')} access.`
+              : `Your role remains ${parsed.data.role.replace('_', ' ')}.`,
+          type: 'system',
+          read: false,
+          actionView: parsed.data.role === 'academy_admin' ? 'admin-command' : 'dashboard',
+        });
+      }
+      return resRows;
+    });
     if (!updated) return res.status(404).json({ error: 'User not found' });
-    return res.json({ success: true, role: updated.role, verified: updated.verified });
+    return res.json({
+      success: true,
+      role: updated.role,
+      verified: updated.verified,
+      roleApprovalStatus: updated.roleApprovalStatus,
+    });
   } catch (err) {
     return safeError(res, err, 'Failed to update user role');
   }

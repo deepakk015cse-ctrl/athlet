@@ -32,6 +32,12 @@ export const users = pgTable(
       .default('athlete')
       .references(() => roles.name),
     avatarUrl: text('avatar_url'),
+    phone: text('phone'),
+    passwordHash: text('password_hash'),
+    authProvider: text('auth_provider').notNull().default('google'), // 'google' | 'password' | 'both'
+    requestedRole: text('requested_role'),
+    roleApprovalStatus: text('role_approval_status').notNull().default('approved'), // 'approved' | 'pending' | 'rejected'
+    termsAcceptedAt: timestamp('terms_accepted_at', { withTimezone: true }),
     verified: boolean('verified').notNull().default(false),
     status: text('status').notNull().default('active'), // 'active' | 'pending' | 'suspended'
     onboardingComplete: boolean('onboarding_complete').notNull().default(false),
@@ -101,6 +107,8 @@ export const athleteProfiles = pgTable(
     heightCm: integer('height_cm'),
     weightKg: integer('weight_kg'),
     dominantSide: text('dominant_side'), // 'Left' | 'Right' | 'Ambidextrous'
+    organization: text('organization'),
+    certification: text('certification'),
     availabilityStatus: text('availability_status').notNull().default('Available'), // 'Available' | 'Under Contract' | 'Trial Invited' | 'Signed'
     bio: text('bio'),
     verified: boolean('verified').notNull().default(false),
@@ -356,4 +364,35 @@ export const notifications = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index('notifications_user_read_idx').on(table.userId, table.read)]
+);
+
+// 17. Server-side opaque session tokens (SHA-256 hashed)
+export const authSessions = pgTable(
+  'auth_sessions',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull().unique(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('auth_sessions_user_idx').on(table.userId)]
+);
+
+// 18. Single-use password reset tokens (SHA-256 hashed)
+export const passwordResetTokens = pgTable(
+  'password_reset_tokens',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull().unique(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('password_reset_tokens_user_idx').on(table.userId)]
 );

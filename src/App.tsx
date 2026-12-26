@@ -66,7 +66,7 @@ const MainViewRouter: React.FC = () => {
 };
 
 const AppGate: React.FC = () => {
-  const { authReady, firebaseUser, user, dataLoading, apiError, refreshAll, signOutUser } =
+  const { authReady, isAuthenticated, user, dataLoading, apiError, refreshAll, signOutUser } =
     useAthlix();
 
   if (!authReady) {
@@ -77,7 +77,7 @@ const AppGate: React.FC = () => {
     );
   }
 
-  if (!firebaseUser) {
+  if (!isAuthenticated) {
     return (
       <>
         <LandingAuthView />

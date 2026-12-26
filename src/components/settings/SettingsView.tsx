@@ -146,7 +146,13 @@ export const SettingsView: React.FC = () => {
       <div className="rounded-xl border border-slate-800/80 bg-[#0c1425] p-5 flex items-center justify-between">
         <div>
           <div className="text-sm font-medium text-white">Session</div>
-          <div className="text-xs text-slate-400">Signed in via Google</div>
+          <div className="text-xs text-slate-400">
+            {user?.authProvider === 'password'
+              ? 'Signed in with email & password'
+              : user?.authProvider === 'both'
+              ? 'Email & password + Google linked'
+              : 'Signed in via Google'}
+          </div>
         </div>
         <button
           onClick={signOutUser}

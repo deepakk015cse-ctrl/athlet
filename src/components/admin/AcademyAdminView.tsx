@@ -11,6 +11,7 @@ interface AdminOverview {
     athletesCount: number;
     coachesCount: number;
     scoutsCount: number;
+    pendingApprovals?: number;
     teamsCount: number;
     sessionsCount: number;
     resultsCount: number;
@@ -21,10 +22,13 @@ interface AdminOverview {
     name: string;
     email: string;
     role: UserRole;
+    requestedRole?: string | null;
+    roleApprovalStatus?: string;
     status: string;
     verified: boolean;
     sportId: string;
     club: string;
+    organization?: string;
   }>;
 }
 
@@ -57,9 +61,22 @@ export const AcademyAdminView: React.FC = () => {
     load();
   }, [isAdmin]);
 
-  const changeRole = async (id: number, role: UserRole) => {
-    await apiPatch(`/api/admin/users/${id}/role`, { role });
-    notify('Role updated');
+  const changeRole = async (
+    id: number,
+    role: UserRole,
+    roleApprovalStatus?: 'approved' | 'rejected'
+  ) => {
+    await apiPatch(`/api/admin/users/${id}/role`, {
+      role,
+      ...(roleApprovalStatus ? { roleApprovalStatus } : {}),
+    });
+    notify(
+      roleApprovalStatus === 'approved'
+        ? 'Admin request approved'
+        : roleApprovalStatus === 'rejected'
+        ? 'Request declined'
+        : 'Role updated'
+    );
     await load();
   };
 
@@ -104,9 +121,9 @@ export const AcademyAdminView: React.FC = () => {
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               {[
                 { label: 'Total members', val: data.metrics.totalUsers },
+                { label: 'Pending approvals', val: data.metrics.pendingApprovals ?? 0 },
                 { label: 'Squads', val: data.metrics.teamsCount },
                 { label: 'Logged sessions', val: data.metrics.sessionsCount },
-                { label: 'Results & records', val: data.metrics.resultsCount + data.metrics.recordsCount },
               ].map((m) => (
                 <div key={m.label} className="rounded-xl border border-slate-800/80 bg-[#0c1425] p-5">
                   <div className="text-xs text-slate-400">{m.label}</div>
@@ -116,6 +133,45 @@ export const AcademyAdminView: React.FC = () => {
                 </div>
               ))}
             </div>
+
+            {data.users.some((u) => u.roleApprovalStatus === 'pending' && u.requestedRole) && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-5 space-y-3">
+                <h2 className="text-sm font-semibold text-amber-200">Pending administrator requests</h2>
+                <div className="divide-y divide-amber-500/15">
+                  {data.users
+                    .filter((u) => u.roleApprovalStatus === 'pending' && u.requestedRole)
+                    .map((u) => (
+                      <div
+                        key={u.id}
+                        className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="text-xs">
+                          <div className="font-semibold text-white">{u.name}</div>
+                          <div className="text-slate-400">
+                            {u.email}
+                            {u.organization ? ` · ${u.organization}` : ''} · Requested:{' '}
+                            <span className="text-amber-300">Academy Admin</span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => changeRole(u.id, 'academy_admin', 'approved')}
+                            className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            onClick={() => changeRole(u.id, u.role, 'rejected')}
+                            className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 cursor-pointer"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
 
             <div className="rounded-xl border border-slate-800/80 bg-[#0c1425] p-5">
               <h2 className="text-sm font-semibold text-white mb-4">Organization directory</h2>
