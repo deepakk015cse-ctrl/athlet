@@ -9,6 +9,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { useAthlix } from '../../context/AthlixContext';
+import { publicPost } from '../../lib/api';
 import { Modal } from '../common/Modal';
 
 export type AuthMode = 'login' | 'register' | 'forgot' | 'reset';
@@ -222,13 +223,9 @@ export const AuthPanel: React.FC<AuthPanelProps> = ({ mode, onModeChange, onClos
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/forgot-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: forgotEmail.trim() }),
+      const data = await publicPost<{ message: string }>('/api/auth/forgot-password', {
+        email: forgotEmail.trim(),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to submit request');
       setSuccessBanner(data.message);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Request failed');
@@ -257,17 +254,11 @@ export const AuthPanel: React.FC<AuthPanelProps> = ({ mode, onModeChange, onClos
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/reset-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          token: resetToken.trim(),
-          password: resetPassword,
-          confirmPassword: resetConfirmPassword,
-        }),
+      const data = await publicPost<{ message: string }>('/api/auth/reset-password', {
+        token: resetToken.trim(),
+        password: resetPassword,
+        confirmPassword: resetConfirmPassword,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unable to reset password');
       setSuccessBanner(data.message);
       setResetToken('');
       setResetPassword('');

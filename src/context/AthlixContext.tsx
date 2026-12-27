@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, Rea
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, signInWithGoogle, logOut } from '../lib/firebase';
 import { getMemorySessionToken, setMemorySessionToken } from '../lib/session';
-import { apiGet, apiPost, apiPatch, apiDelete, publicGet } from '../lib/api';
+import { apiGet, apiPost, apiPatch, apiDelete, publicGet, publicPost } from '../lib/api';
 import {
   UserProfile,
   SportDefinition,
@@ -187,12 +187,23 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
         setNotifications(notifRes.notifications);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to load workspace';
-        setApiError(message);
+        if (
+          message.includes('Authentication required') ||
+          message.includes('Session expired') ||
+          message.includes('Invalid or expired authentication token')
+        ) {
+          setMemorySessionToken(null);
+          setHasPasswordSession(false);
+          clearWorkspaceState();
+          notify('Your session expired. Please sign in again.', 'error');
+        } else {
+          setApiError(message);
+        }
       } finally {
         setDataLoading(false);
       }
     },
-    []
+    [clearWorkspaceState, notify]
   );
 
   const refreshAll = useCallback(
@@ -244,20 +255,12 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
 
   const signInWithEmail = useCallback(
     async (email: string, password: string) => {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
-      });
+      const payload = await publicPost<{ token?: string; user?: UserProfile; error?: string }>(
+        '/api/auth/login',
+        { email, password }
+      );
 
-      let payload: { token?: string; user?: UserProfile; error?: string } = {};
-      try {
-        payload = await res.json();
-      } catch {
-        payload = {};
-      }
-
-      if (!res.ok || !payload.token || !payload.user) {
+      if (!payload.token || !payload.user) {
         throw new Error(payload.error || 'Invalid email or password');
       }
 
@@ -274,23 +277,14 @@ export const AthlixProvider: React.FC<{ children: ReactNode }> = ({ children }) 
   );
 
   const registerAccount = useCallback(async (body: RegisterPayload): Promise<RegisterResponse> => {
-    const res = await fetch('/api/auth/register', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const payload = await publicPost<
+      Partial<RegisterResponse> & {
+        error?: string;
+        fieldErrors?: Record<string, string[]>;
+      }
+    >('/api/auth/register', body);
 
-    let payload: Partial<RegisterResponse> & {
-      error?: string;
-      fieldErrors?: Record<string, string[]>;
-    } = {};
-    try {
-      payload = await res.json();
-    } catch {
-      payload = {};
-    }
-
-    if (!res.ok || !payload.success) {
+    if (!payload.success) {
       throw new Error(payload.error || 'Could not create account');
     }
 

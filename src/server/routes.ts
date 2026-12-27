@@ -258,7 +258,23 @@ const registerSchema = z
     message: 'Passwords do not match',
   });
 
-apiRouter.post('/auth/register', authLimiter, async (req, res) => {
+const publicAuthRouter = Router();
+const PUBLIC_AUTH_PATHS = [
+  '/auth/register',
+  '/auth/login',
+  '/auth/logout',
+  '/auth/forgot-password',
+  '/auth/reset-password',
+];
+
+for (const authPath of PUBLIC_AUTH_PATHS) {
+  publicAuthRouter.options(authPath, (_req, res) => {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    return res.status(204).end();
+  });
+}
+
+publicAuthRouter.post('/auth/register', authLimiter, async (req, res) => {
   try {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -394,7 +410,7 @@ const loginSchema = z.object({
   password: z.string().min(1, 'Password is required').max(128),
 });
 
-apiRouter.post('/auth/login', authLimiter, async (req, res) => {
+publicAuthRouter.post('/auth/login', authLimiter, async (req, res) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -486,7 +502,7 @@ apiRouter.post('/auth/login', authLimiter, async (req, res) => {
   }
 });
 
-apiRouter.post('/auth/logout', async (req, res) => {
+publicAuthRouter.post('/auth/logout', async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -504,7 +520,7 @@ apiRouter.post('/auth/logout', async (req, res) => {
   }
 });
 
-apiRouter.post('/auth/forgot-password', authLimiter, async (req, res) => {
+publicAuthRouter.post('/auth/forgot-password', authLimiter, async (req, res) => {
   try {
     const parsed = z.object({ email: z.string().trim().email('Enter a valid email address') }).safeParse(req.body);
     if (!parsed.success) {
@@ -554,7 +570,7 @@ const resetPasswordSchema = z
     message: 'Passwords do not match',
   });
 
-apiRouter.post('/auth/reset-password', authLimiter, async (req, res) => {
+publicAuthRouter.post('/auth/reset-password', authLimiter, async (req, res) => {
   try {
     const parsed = resetPasswordSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -602,6 +618,16 @@ apiRouter.post('/auth/reset-password', authLimiter, async (req, res) => {
     return safeError(res, err, 'Unable to reset password');
   }
 });
+
+for (const authPath of PUBLIC_AUTH_PATHS) {
+  publicAuthRouter.all(authPath, (_req, res) => {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    return res.status(405).json({ error: 'Method not allowed' });
+  });
+}
+
+// Mount public authentication router BEFORE requireAuth middleware
+apiRouter.use(publicAuthRouter);
 
 // ---------- AUTHENTICATED ROUTES ----------
 apiRouter.use(requireAuth);
